@@ -149,7 +149,6 @@ class LOBFeatureEngineer:
         return (bid_vol - ask_vol) / total
 
     def extract_feature_matrix(self, df: pd.DataFrame) -> np.ndarray:
-
         T = len(df)
         features = np.zeros((T, self.lob_depth, 4), dtype=np.float32)
 
@@ -159,9 +158,10 @@ class LOBFeatureEngineer:
             features[:, i, 2] = df[f"ask_price_{i}"].values
             features[:, i, 3] = df[f"ask_size_{i}"].values
 
-        ref_price = features[:, 0, 0:1]
-        features[:, :, 0] = (features[:, :, 0] - ref_price) / (ref_price + 1e-9)
-        features[:, :, 2] = (features[:, :, 2] - ref_price) / (ref_price + 1e-9)
+        ref_price = features[:, 0, 0:1].copy()
+
+        features[:, :, 0] = ((features[:, :, 0] - ref_price) / (ref_price + 1e-9)) * 10000.0
+        features[:, :, 2] = ((features[:, :, 2] - ref_price) / (ref_price + 1e-9)) * 10000.0
 
         for j in [1, 3]:
             col_max = features[:, :, j].max(axis=1, keepdims=True) + 1e-9

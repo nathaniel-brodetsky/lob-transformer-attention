@@ -270,9 +270,8 @@ class RegimeHead(nn.Module):
                     nn.init.zeros_(module.bias)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        pooled = x.mean(dim=1)
-        return self.classifier(pooled)
-
+        last_token = x[:, -1, :]
+        return self.classifier(last_token)
 
 class LOBTransformer(nn.Module):
     def __init__(
