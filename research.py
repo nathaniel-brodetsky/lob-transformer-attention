@@ -56,7 +56,7 @@ def plot_regime_dynamics(dm: LOBDataModule):
 
 
 def plot_attention_manifold(model: LOBTransformer, dm: LOBDataModule):
-    print("Выполнение forward pass и извлечение матриц внимания...")
+    print("Performing forward pass and extracting attention matrices...")
     model.eval()
 
     lob_batch, ts_batch, label_batch = dm.get_dummy_batch(batch_size=1)
@@ -67,7 +67,7 @@ def plot_attention_manifold(model: LOBTransformer, dm: LOBDataModule):
         logits, last_attn, all_attn = model(lob_batch, ts_batch, return_all_attn=True)
 
     probs = torch.softmax(logits, dim=-1)
-    print(f"Вероятности режимов для сэмпла: {probs[0].cpu().numpy().round(4)}")
+    print(f"Regime probabilities for sample: {probs[0].cpu().numpy().round(4)}")
 
     attn_matrix = all_attn[-1][0, 0].cpu().numpy()
     T_plus1 = attn_matrix.shape[0]
@@ -80,14 +80,14 @@ def plot_attention_manifold(model: LOBTransformer, dm: LOBDataModule):
     ax.set_xlabel("Key Position (Market State Retrieved)", fontsize=11)
     ax.set_ylabel("Query Position (Current Observation)", fontsize=11)
 
-    ax.set_xticks([0] + list(range(10, T_plus1, 10)))
-    ax.set_xticklabels(["CLS"] + [str(i) for i in range(10, T_plus1, 10)])
-    ax.set_yticks([0] + list(range(10, T_plus1, 10)))
-    ax.set_yticklabels(["CLS"] + [str(i) for i in range(10, T_plus1, 10)])
+    ax.set_xticks(list(range(0, T_plus1, 10)))
+    ax.set_xticklabels([str(i) for i in range(0, T_plus1, 10)])
+    ax.set_yticks(list(range(0, T_plus1, 10)))
+    ax.set_yticklabels([str(i) for i in range(0, T_plus1, 10)])
 
     plt.tight_layout()
     plt.savefig("attention_heatmap.png", dpi=150, bbox_inches="tight")
-    print("Сохранено: attention_heatmap.png")
+    print("Saved: attention_heatmap.png")
     plt.close()
 
 

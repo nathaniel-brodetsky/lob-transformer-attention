@@ -251,7 +251,6 @@ class LOBInputProjection(nn.Module):
 
 
 class RegimeHead(nn.Module):
-
     def __init__(self, d_model: int, num_regimes: int, dropout: float = 0.1) -> None:
         super().__init__()
         self.classifier = nn.Sequential(
@@ -271,12 +270,11 @@ class RegimeHead(nn.Module):
                     nn.init.zeros_(module.bias)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        pooled = x[:, 0, :]
+        pooled = x.mean(dim=1)
         return self.classifier(pooled)
 
 
 class LOBTransformer(nn.Module):
-
     def __init__(
             self,
             lob_depth: int = 10,
@@ -297,9 +295,6 @@ class LOBTransformer(nn.Module):
         self.num_heads = num_heads
         self.num_layers = num_layers
         self.max_seq_len = max_seq_len
-
-        self.cls_token = nn.Parameter(torch.zeros(1, 1, d_model))
-        nn.init.trunc_normal_(self.cls_token, std=0.02)
 
         self.input_projection = LOBInputProjection(
             lob_depth=lob_depth,
@@ -335,9 +330,6 @@ class LOBTransformer(nn.Module):
         B = lob_snapshot.shape[0]
 
         x = self.input_projection(lob_snapshot, timestamps)
-
-        cls = self.cls_token.expand(B, -1, -1)
-        x = torch.cat([cls, x], dim=1)
 
         all_attn_weights: list = []
         last_attn_weights: Optional[torch.Tensor] = None

@@ -75,12 +75,12 @@ def validate(model, loader, criterion, device):
 
 
 def main():
-    print(f"Запуск обучения на устройстве: {DEVICE}")
+    print(f"Starting training on device: {DEVICE}")
 
-    print("Генерация данных (30,000 шагов)...")
+    print("Generating data (30,000 steps)...")
     dm = LOBDataModule(num_steps=30000, seq_len=64, lob_depth=10, batch_size=BATCH_SIZE)
     train_loader, val_loader, test_loader = dm.get_loaders()
-    print(f"Батчей: Train={len(train_loader)}, Val={len(val_loader)}, Test={len(test_loader)}")
+    print(f"Batches: Train={len(train_loader)}, Val={len(val_loader)}, Test={len(test_loader)}")
 
     model = LOBTransformer(
         lob_depth=10,
@@ -90,23 +90,15 @@ def main():
         num_regimes=4
     ).to(DEVICE)
 
-    class_counts = dm.df['regime'].value_counts().sort_index().values
-    total_samples = class_counts.sum()
-    weights = total_samples / (len(class_counts) * class_counts)
-    class_weights_tensor = torch.tensor(weights, dtype=torch.float32).to(DEVICE)
-
-    print(f"Веса классов для Loss-функции: {weights.round(2)}")
-
     optimizer = optim.AdamW(model.parameters(), lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY)
-
-    criterion = nn.CrossEntropyLoss(weight=class_weights_tensor, label_smoothing=0.1)
+    criterion = nn.CrossEntropyLoss(label_smoothing=0.1)
 
     total_steps = EPOCHS * len(train_loader)
     scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=total_steps, eta_min=1e-6)
 
     best_val_acc = 0.0
 
-    print("\nСтарт обучения...")
+    print("\nStarting training...")
     for epoch in range(1, EPOCHS + 1):
         train_loss, train_acc = train_epoch(model, train_loader, optimizer, scheduler, criterion, DEVICE)
         val_loss, val_acc = validate(model, val_loader, criterion, DEVICE)
@@ -122,9 +114,8 @@ def main():
             best_val_acc = val_acc
             torch.save(model.state_dict(), "best_lob_transformer.pth")
 
-    print("\nОбучение завершено!")
-    print(f"Лучшая точность на валидации: {best_val_acc * 100:.1f}%")
-
+    print("\nTraining completed!")
+    print(f"Best validation accuracy: {best_val_acc * 100:.1f}%")
 
 if __name__ == "__main__":
     main()
