@@ -2,6 +2,8 @@ import math
 import numpy as np
 import pandas as pd
 from typing import Dict, List, Optional, Tuple, Union
+import torch
+from torch.utils.data import Dataset, DataLoader
 
 
 class LOBSnapshot:
@@ -127,3 +129,154 @@ class LOBSynthesizer:
             records.append(row)
 
         return pd.DataFrame(records)
+
+
+class LOBFeatureEngineer:
+
+    def __init__(self, lob_depth: int = 10) -> None:
+        self.lob_depth = lob_depth
+
+    def compute_mid_price(self, df: pd.DataFrame) -> pd.Series:
+        return (df["bid_price_0"] + df["ask_price_0"]) / 2.0
+
+    def compute_spread(self, df: pd.DataFrame) -> pd.Series:
+        return df["ask_price_0"] - df["bid_price_0"]
+
+    def compute_order_imbalance(self, df: pd.DataFrame, depth: int = 5) -> pd.Series:
+        bid_vol = sum(df[f"bid_size_{i}"] for i in range(depth))
+        ask_vol = sum(df[f"ask_size_{i}"] for i in range(depth))
+        total = bid_vol + ask_vol + 1e-9
+        return (bid_vol - ask_vol) / total
+
+    def extract_feature_matrix(self, df: pd.DataFrame) -> np.ndarray:
+
+        T = len(df)
+        features = np.zeros((T, self.lob_depth, 4), dtype=np.float32)
+
+        for i in range(self.lob_depth):
+            features[:, i, 0] = df[f"bid_price_{i}"].values
+            features[:, i, 1] = df[f"bid_size_{i}"].values
+            features[:, i, 2] = df[f"ask_price_{i}"].values
+            features[:, i, 3] = df[f"ask_size_{i}"].values
+
+        ref_price = features[:, 0, 0:1]
+        features[:, :, 0] = (features[:, :, 0] - ref_price) / (ref_price + 1e-9)
+        features[:, :, 2] = (features[:, :, 2] - ref_price) / (ref_price + 1e-9)
+
+        for j in [1, 3]:
+            col_max = features[:, :, j].max(axis=1, keepdims=True) + 1e-9
+            features[:, :, j] = features[:, :, j] / col_max
+
+        return features
+
+
+class LOBSequenceDataset(Dataset):
+
+    def __init__(
+            self,
+            df: pd.DataFrame,
+            seq_len: int = 64,
+            lob_depth: int = 10,
+            stride: int = 1,
+    ) -> None:
+        self.seq_len = seq_len
+        self.lob_depth = lob_depth
+        self.stride = stride
+
+        engineer = LOBFeatureEngineer(lob_depth)
+        self.features = engineer.extract_feature_matrix(df)
+        self.timestamps = df[LOBSnapshot.TIMESTAMP].values.astype(np.float32)
+        self.labels = df[LOBSnapshot.REGIME_LABEL].values.astype(np.int64)
+
+        self.indices = list(range(0, len(df) - seq_len, stride))
+
+    def __len__(self) -> int:
+        return len(self.indices)
+
+    def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
+        start = self.indices[idx]
+        end = start + self.seq_len
+
+        lob_seq = self.features[start:end]
+        ts_seq = self.timestamps[start:end]
+        label = int(self.labels[end - 1])
+
+        ts_norm = (ts_seq - ts_seq[0]) / (ts_seq[-1] - ts_seq[0] + 1e-9)
+
+        return {
+            "lob": torch.from_numpy(lob_seq).float(),
+            "timestamps": torch.from_numpy(ts_norm).float(),
+            "label": torch.tensor(label, dtype=torch.long),
+        }
+
+
+class LOBDataModule:
+
+    def __init__(
+            self,
+            num_steps: int = 20000,
+            seq_len: int = 64,
+            lob_depth: int = 10,
+            batch_size: int = 32,
+            train_split: float = 0.7,
+            val_split: float = 0.15,
+            seed: int = 42,
+            num_workers: int = 0,
+    ) -> None:
+        self.num_steps = num_steps
+        self.seq_len = seq_len
+        self.lob_depth = lob_depth
+        self.batch_size = batch_size
+        self.train_split = train_split
+        self.val_split = val_split
+        self.seed = seed
+        self.num_workers = num_workers
+
+        synthesizer = LOBSynthesizer(lob_depth=lob_depth, seed=seed)
+        self.df = synthesizer.synthesize(num_steps=num_steps)
+
+    def _split_df(self) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+        n = len(self.df)
+        train_end = int(n * self.train_split)
+        val_end = int(n * (self.train_split + self.val_split))
+
+        return (
+            self.df.iloc[:train_end].reset_index(drop=True),
+            self.df.iloc[train_end:val_end].reset_index(drop=True),
+            self.df.iloc[val_end:].reset_index(drop=True),
+        )
+
+    def get_loaders(self) -> Tuple[DataLoader, DataLoader, DataLoader]:
+        train_df, val_df, test_df = self._split_df()
+
+        train_ds = LOBSequenceDataset(train_df, self.seq_len, self.lob_depth, stride=1)
+        val_ds = LOBSequenceDataset(val_df, self.seq_len, self.lob_depth, stride=self.seq_len)
+        test_ds = LOBSequenceDataset(test_df, self.seq_len, self.lob_depth, stride=self.seq_len)
+
+        train_loader = DataLoader(
+            train_ds, batch_size=self.batch_size, shuffle=True,
+            num_workers=self.num_workers, pin_memory=True, drop_last=True,
+        )
+        val_loader = DataLoader(
+            val_ds, batch_size=self.batch_size, shuffle=False,
+            num_workers=self.num_workers, pin_memory=True,
+        )
+        test_loader = DataLoader(
+            test_ds, batch_size=self.batch_size, shuffle=False,
+            num_workers=self.num_workers, pin_memory=True,
+        )
+
+        return train_loader, val_loader, test_loader
+
+    def get_dummy_batch(self, batch_size: int = 4) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        ds = LOBSequenceDataset(
+            self.df.iloc[: self.seq_len * batch_size + self.seq_len].reset_index(drop=True),
+            self.seq_len,
+            self.lob_depth,
+            stride=self.seq_len,
+        )
+        samples = [ds[i] for i in range(min(batch_size, len(ds)))]
+        lob = torch.stack([s["lob"] for s in samples])
+        ts = torch.stack([s["timestamps"] for s in samples])
+        labels = torch.stack([s["label"] for s in samples])
+        return lob, ts, labels
