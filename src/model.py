@@ -195,3 +195,167 @@ class TransformerEncoderLayer(nn.Module):
             x = self.norm2(x + self.ff(x))
 
         return x, attn_weights
+
+
+class LOBInputProjection(nn.Module):
+
+    def __init__(
+            self,
+            lob_depth: int,
+            num_features_per_level: int,
+            d_model: int,
+            time_embed_dim: int,
+            dropout: float = 0.1,
+    ) -> None:
+        super().__init__()
+        self.lob_depth = lob_depth
+        self.num_features_per_level = num_features_per_level
+        raw_dim = lob_depth * num_features_per_level
+
+        self.time2vec = Time2Vec(1, time_embed_dim)
+
+        self.lob_proj = nn.Sequential(
+            nn.Linear(raw_dim, d_model),
+            nn.LayerNorm(d_model),
+            nn.GELU(),
+            nn.Dropout(dropout),
+        )
+
+        self.time_proj = nn.Linear(time_embed_dim, d_model)
+
+        self.fusion = nn.Linear(d_model * 2, d_model)
+
+        self._init_weights()
+
+    def _init_weights(self) -> None:
+        for module in self.modules():
+            if isinstance(module, nn.Linear):
+                nn.init.xavier_uniform_(module.weight)
+                if module.bias is not None:
+                    nn.init.zeros_(module.bias)
+
+    def forward(
+            self, lob_snapshot: torch.Tensor, timestamps: torch.Tensor
+    ) -> torch.Tensor:
+        B, T, _ = lob_snapshot.shape[:3]
+
+        lob_flat = lob_snapshot.view(B, T, -1)
+        lob_emb = self.lob_proj(lob_flat)
+
+        ts = timestamps.unsqueeze(-1).float()
+        time_emb = self.time2vec(ts)
+        time_emb = self.time_proj(time_emb)
+
+        fused = torch.cat([lob_emb, time_emb], dim=-1)
+        return self.fusion(fused)
+
+
+class RegimeHead(nn.Module):
+
+    def __init__(self, d_model: int, num_regimes: int, dropout: float = 0.1) -> None:
+        super().__init__()
+        self.classifier = nn.Sequential(
+            nn.LayerNorm(d_model),
+            nn.Dropout(dropout),
+            nn.Linear(d_model, d_model // 2),
+            nn.GELU(),
+            nn.Linear(d_model // 2, num_regimes),
+        )
+        self._init_weights()
+
+    def _init_weights(self) -> None:
+        for module in self.classifier.modules():
+            if isinstance(module, nn.Linear):
+                nn.init.xavier_uniform_(module.weight)
+                if module.bias is not None:
+                    nn.init.zeros_(module.bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        pooled = x[:, 0, :]
+        return self.classifier(pooled)
+
+
+class LOBTransformer(nn.Module):
+
+    def __init__(
+            self,
+            lob_depth: int = 10,
+            num_features_per_level: int = 4,
+            d_model: int = 256,
+            num_heads: int = 8,
+            num_layers: int = 6,
+            d_ff: int = 1024,
+            time_embed_dim: int = 64,
+            num_regimes: int = 4,
+            max_seq_len: int = 512,
+            dropout: float = 0.1,
+            use_rotary: bool = True,
+            pre_norm: bool = True,
+    ) -> None:
+        super().__init__()
+        self.d_model = d_model
+        self.num_heads = num_heads
+        self.num_layers = num_layers
+        self.max_seq_len = max_seq_len
+
+        self.cls_token = nn.Parameter(torch.zeros(1, 1, d_model))
+        nn.init.trunc_normal_(self.cls_token, std=0.02)
+
+        self.input_projection = LOBInputProjection(
+            lob_depth=lob_depth,
+            num_features_per_level=num_features_per_level,
+            d_model=d_model,
+            time_embed_dim=time_embed_dim,
+            dropout=dropout,
+        )
+
+        self.encoder_layers = nn.ModuleList([
+            TransformerEncoderLayer(
+                d_model=d_model,
+                num_heads=num_heads,
+                d_ff=d_ff,
+                dropout=dropout,
+                use_rotary=use_rotary,
+                pre_norm=pre_norm,
+            )
+            for _ in range(num_layers)
+        ])
+
+        self.final_norm = nn.LayerNorm(d_model, eps=1e-6)
+        self.regime_head = RegimeHead(d_model, num_regimes, dropout)
+
+    def forward(
+            self,
+            lob_snapshot: torch.Tensor,
+            timestamps: torch.Tensor,
+            mask: Optional[torch.Tensor] = None,
+            return_all_attn: bool = False,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[list]]:
+
+        B = lob_snapshot.shape[0]
+
+        x = self.input_projection(lob_snapshot, timestamps)
+
+        cls = self.cls_token.expand(B, -1, -1)
+        x = torch.cat([cls, x], dim=1)
+
+        all_attn_weights: list = []
+        last_attn_weights: Optional[torch.Tensor] = None
+
+        for layer in self.encoder_layers:
+            x, attn_weights = layer(x, mask)
+            if return_all_attn:
+                all_attn_weights.append(attn_weights.detach())
+            last_attn_weights = attn_weights
+
+        x = self.final_norm(x)
+        logits = self.regime_head(x)
+
+        return (
+            logits,
+            last_attn_weights,
+            all_attn_weights if return_all_attn else None,
+        )
+
+    def count_parameters(self) -> int:
+        return sum(p.numel() for p in self.parameters() if p.requires_grad)
