@@ -55,3 +55,143 @@ class RotaryPositionalEncoding(nn.Module):
         sin = self.sin_cache[:, :, :seq_len, :]
 
         return (x * cos) + (self._rotate_half(x) * sin)
+
+
+class MultiHeadAttention(nn.Module):
+
+    def __init__(
+            self,
+            d_model: int,
+            num_heads: int,
+            dropout: float = 0.1,
+            use_rotary: bool = True,
+    ) -> None:
+        super().__init__()
+        assert d_model % num_heads == 0, "d_model must be divisible by num_heads"
+
+        self.d_model = d_model
+        self.num_heads = num_heads
+        self.d_k = d_model // num_heads
+        self.scale = math.sqrt(self.d_k)
+        self.use_rotary = use_rotary
+
+        self.W_q = nn.Linear(d_model, d_model, bias=False)
+        self.W_k = nn.Linear(d_model, d_model, bias=False)
+        self.W_v = nn.Linear(d_model, d_model, bias=False)
+
+        self.W_o = nn.Linear(d_model, d_model, bias=False)
+
+        self.attn_dropout = nn.Dropout(dropout)
+        self.resid_dropout = nn.Dropout(dropout)
+
+        if use_rotary:
+            self.rope = RotaryPositionalEncoding(self.d_k)
+
+        self._init_weights()
+
+    def _init_weights(self) -> None:
+        for module in [self.W_q, self.W_k, self.W_v, self.W_o]:
+            nn.init.xavier_uniform_(module.weight)
+
+    def _split_heads(self, x: torch.Tensor) -> torch.Tensor:
+        B, T, _ = x.shape
+        return x.view(B, T, self.num_heads, self.d_k).transpose(1, 2)
+
+    def _merge_heads(self, x: torch.Tensor) -> torch.Tensor:
+        B, H, T, D = x.shape
+        return x.transpose(1, 2).contiguous().view(B, T, H * D)
+
+    def forward(
+            self,
+            query: torch.Tensor,
+            key: torch.Tensor,
+            value: torch.Tensor,
+            mask: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+
+        B, T_q, _ = query.shape
+        _, T_k, _ = key.shape
+
+        Q = self._split_heads(self.W_q(query))
+        K = self._split_heads(self.W_k(key))
+        V = self._split_heads(self.W_v(value))
+
+        if self.use_rotary:
+            Q = self.rope(Q, T_q)
+            K = self.rope(K, T_k)
+
+        attn_logits = torch.matmul(Q, K.transpose(-2, -1)) / self.scale
+
+        if mask is not None:
+            attn_logits = attn_logits.masked_fill(mask == 0, float("-inf"))
+
+        attn_weights = F.softmax(attn_logits, dim=-1)
+        attn_weights_dropped = self.attn_dropout(attn_weights)
+
+        context = torch.matmul(attn_weights_dropped, V)
+        output = self.resid_dropout(self.W_o(self._merge_heads(context)))
+
+        return output, attn_weights
+
+
+class FeedForward(nn.Module):
+
+    def __init__(self, d_model: int, d_ff: int, dropout: float = 0.1) -> None:
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(d_model, d_ff),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(d_ff, d_model),
+            nn.Dropout(dropout),
+        )
+        self._init_weights()
+
+    def _init_weights(self) -> None:
+        for module in self.net.modules():
+            if isinstance(module, nn.Linear):
+                nn.init.xavier_uniform_(module.weight)
+                if module.bias is not None:
+                    nn.init.zeros_(module.bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.net(x)
+
+
+class TransformerEncoderLayer(nn.Module):
+
+    def __init__(
+            self,
+            d_model: int,
+            num_heads: int,
+            d_ff: int,
+            dropout: float = 0.1,
+            use_rotary: bool = True,
+            pre_norm: bool = True,
+    ) -> None:
+        super().__init__()
+        self.pre_norm = pre_norm
+        self.self_attn = MultiHeadAttention(d_model, num_heads, dropout, use_rotary)
+        self.ff = FeedForward(d_model, d_ff, dropout)
+
+        self.norm1 = nn.LayerNorm(d_model, eps=1e-6)
+        self.norm2 = nn.LayerNorm(d_model, eps=1e-6)
+
+    def forward(
+            self,
+            x: torch.Tensor,
+            mask: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+
+        if self.pre_norm:
+            normed = self.norm1(x)
+            attn_out, attn_weights = self.self_attn(normed, normed, normed, mask)
+            x = x + attn_out
+
+            x = x + self.ff(self.norm2(x))
+        else:
+            attn_out, attn_weights = self.self_attn(x, x, x, mask)
+            x = self.norm1(x + attn_out)
+            x = self.norm2(x + self.ff(x))
+
+        return x, attn_weights
